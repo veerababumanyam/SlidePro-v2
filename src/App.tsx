@@ -2,10 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Chat } from './components/Chat';
 import { SlidePreview } from './components/SlidePreview';
-import { DeckData, DeckSettings, ChatMessage, AgentStage, SlideData, PresentationTemplate } from './types';
+import { DeckData, DeckSettings, ChatMessage, AgentStage, SlideData, PresentationTemplate, LLMSettings } from './types';
 import { AgentOrchestrator, editSlideVisual, animateVisual, regenerateVisual } from './services/geminiService';
+import { updateDeck, fetchDeck, createDeck, fetchLLMSettings } from './services/api';
 import { v4 as uuidv4 } from 'uuid';
 import { Presentation, Key } from 'lucide-react';
+import { useHistory, useAutoSave } from './hooks';
 
 declare global {
   interface Window {
@@ -18,11 +20,19 @@ declare global {
 
 export default function App() {
   const [hasKey, setHasKey] = useState<boolean>(true);
+  const [llmSettings, setLlmSettings] = useState<LLMSettings | null>(null);
 
   useEffect(() => {
     if (window.aistudio) {
       window.aistudio.hasSelectedApiKey().then(setHasKey);
     }
+    // Load LLM settings from backend
+    fetchLLMSettings()
+      .then(settings => {
+        setLlmSettings(settings);
+        setHasKey(true); // If backend responds, we have a configured provider
+      })
+      .catch(err => console.error('Failed to load LLM settings:', err));
   }, []);
 
   const handleSelectKey = async () => {
@@ -48,81 +58,41 @@ export default function App() {
     useMaps: false,
   });
 
-  const [deck, setDeck] = useState<DeckData | null>(null);
-  
-  // History state
-  const [history, setHistory] = useState<DeckData[]>([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
-  const historyIndexRef = useRef(-1);
+  // ── History (undo/redo) via composable hook ──
+  const {
+    current: deck,
+    push: pushHistory,
+    undo: handleUndo,
+    redo: handleRedo,
+    reset: resetHistory,
+    setCurrent: setDeckDirect,
+    canUndo,
+    canRedo,
+  } = useHistory<DeckData>();
 
-  // Auto-save state
-  const [isSaving, setIsSaving] = useState(false);
-  const [lastSaved, setLastSaved] = useState<Date | null>(null);
+  const updateDeckWithHistory = (newDeck: DeckData) => pushHistory(newDeck);
 
-  const updateDeckWithHistory = (newDeck: DeckData) => {
-    setDeck(newDeck);
-    setHistory(prev => {
-      const currentIndex = historyIndexRef.current;
-      const newHistory = prev.slice(0, currentIndex + 1);
-      historyIndexRef.current = currentIndex + 1;
-      setHistoryIndex(currentIndex + 1);
-      return [...newHistory, newDeck];
-    });
-  };
+  // ── Auto-save via composable hook ──
+  const { isSaving, lastSaved } = useAutoSave({
+    saveFn: async () => {
+      if (deck && deck.id) {
+        await updateDeck(deck.id, deck.title, settings, deck.slides);
+      }
+      localStorage.setItem('autosave_settings', JSON.stringify(settings));
+    },
+    intervalMs: 60_000,
+    enabled: true,
+  });
 
-  const handleUndo = () => {
-    if (historyIndex > 0) {
-      const newIndex = historyIndex - 1;
-      setHistoryIndex(newIndex);
-      historyIndexRef.current = newIndex;
-      setDeck(history[newIndex]);
-    }
-  };
-
-  const handleRedo = () => {
-    if (historyIndex < history.length - 1) {
-      const newIndex = historyIndex + 1;
-      setHistoryIndex(newIndex);
-      historyIndexRef.current = newIndex;
-      setDeck(history[newIndex]);
-    }
-  };
-
-  // Auto-save logic
+  // Restore settings from localStorage on mount
   useEffect(() => {
-    const savedDeck = localStorage.getItem('autosave_deck');
     const savedSettings = localStorage.getItem('autosave_settings');
-    if (savedDeck) {
-      try {
-        const parsedDeck = JSON.parse(savedDeck);
-        setDeck(parsedDeck);
-        setHistory([parsedDeck]);
-        setHistoryIndex(0);
-        historyIndexRef.current = 0;
-      } catch (e) {}
-    }
     if (savedSettings) {
       try {
         setSettings(JSON.parse(savedSettings));
-      } catch (e) {}
+      } catch (e) { }
     }
   }, []);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      if (deck) {
-        setIsSaving(true);
-        localStorage.setItem('autosave_deck', JSON.stringify(deck));
-        localStorage.setItem('autosave_settings', JSON.stringify(settings));
-        setTimeout(() => {
-          setIsSaving(false);
-          setLastSaved(new Date());
-        }, 1000);
-      }
-    }, 120000); // 2 minutes
-
-    return () => clearInterval(interval);
-  }, [deck, settings]);
 
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -133,18 +103,18 @@ export default function App() {
     }
   ]);
   const [agentStage, setAgentStage] = useState<AgentStage>('idle');
-  
+
   const orchestratorRef = useRef<AgentOrchestrator | null>(null);
 
   useEffect(() => {
     orchestratorRef.current = new AgentOrchestrator(
       setAgentStage,
       updateDeckWithHistory,
-      (msg) => setMessages(prev => [...prev, { id: uuidv4(), role: 'system', content: msg, timestamp: Date.now() }])
+      (msg) => setMessages(prev => [...prev, { id: uuidv4(), role: 'system', content: msg, timestamp: Date.now() }]),
+      llmSettings?.provider
     );
-  }, []);
-
-  const handleSendMessage = async (content: string, currentSettings: DeckSettings = settings) => {
+  }, [llmSettings?.provider]);
+  const handleSendMessage = async (content: string, currentSettings: DeckSettings = settings, customData?: string) => {
     const newUserMsg: ChatMessage = { id: uuidv4(), role: 'user', content, timestamp: Date.now() };
     setMessages(prev => [...prev, newUserMsg]);
 
@@ -163,23 +133,35 @@ export default function App() {
     try {
       if (!deck) {
         // Generate new deck
-        await orchestratorRef.current.generateDeck(content, currentSettings);
+        const newDeck = await orchestratorRef.current.generateDeck(content, currentSettings, customData);
+        try {
+          // Immediately save the new deck to the backend to get a real DB-backed record
+          // The initial newDeck has a UUID but the backend might issue its own (or accept ours)
+          // We'll pass our title and settings
+          const savedDeck = await createDeck(newDeck.title, currentSettings, newDeck.slides);
+          // Update local state with the saved deck which includes any backend-specific IDs/formatting
+          resetHistory(savedDeck);
+        } catch (dbError) {
+          console.error("Failed to save new deck to backend:", dbError);
+          // Fallback to local memory if backend fails
+          resetHistory(newDeck);
+        }
       } else {
         // Refine existing deck (simplified for now - just acknowledges)
-        setMessages(prev => [...prev, { 
-          id: uuidv4(), 
-          role: 'assistant', 
-          content: "I've noted your feedback. In a full implementation, I would now apply these changes across the deck.", 
-          timestamp: Date.now() 
+        setMessages(prev => [...prev, {
+          id: uuidv4(),
+          role: 'assistant',
+          content: "I've noted your feedback. In a full implementation, I would now apply these changes across the deck.",
+          timestamp: Date.now()
         }]);
       }
     } catch (error) {
       console.error(error);
-      setMessages(prev => [...prev, { 
-        id: uuidv4(), 
-        role: 'assistant', 
-        content: "Sorry, I encountered an error while processing your request.", 
-        timestamp: Date.now() 
+      setMessages(prev => [...prev, {
+        id: uuidv4(),
+        role: 'assistant',
+        content: "Sorry, I encountered an error while processing your request.",
+        timestamp: Date.now()
       }]);
     }
   };
@@ -192,37 +174,37 @@ export default function App() {
 
   const handleRefineSlide = async (slide: SlideData, instruction: string) => {
     if (!orchestratorRef.current || !deck) return;
-    
+
     setAgentStage('reviewing');
-    setMessages(prev => [...prev, { 
-      id: uuidv4(), 
-      role: 'system', 
-      content: `Refining slide "${slide.title}"...`, 
-      timestamp: Date.now() 
+    setMessages(prev => [...prev, {
+      id: uuidv4(),
+      role: 'system',
+      content: `Refining slide "${slide.title}"...`,
+      timestamp: Date.now()
     }]);
 
     try {
       const refinedSlide = await orchestratorRef.current.refineSlide(slide, instruction);
-      
+
       const newDeck = {
         ...deck,
         slides: deck.slides.map(s => s.id === slide.id ? refinedSlide : s)
       };
       updateDeckWithHistory(newDeck);
-      
-      setMessages(prev => [...prev, { 
-        id: uuidv4(), 
-        role: 'system', 
-        content: `Slide "${slide.title}" updated successfully.`, 
-        timestamp: Date.now() 
+
+      setMessages(prev => [...prev, {
+        id: uuidv4(),
+        role: 'system',
+        content: `Slide "${slide.title}" updated successfully.`,
+        timestamp: Date.now()
       }]);
     } catch (error) {
       console.error(error);
-      setMessages(prev => [...prev, { 
-        id: uuidv4(), 
-        role: 'system', 
-        content: "Failed to refine slide.", 
-        timestamp: Date.now() 
+      setMessages(prev => [...prev, {
+        id: uuidv4(),
+        role: 'system',
+        content: "Failed to refine slide.",
+        timestamp: Date.now()
       }]);
     } finally {
       setAgentStage('complete');
@@ -247,11 +229,11 @@ export default function App() {
     if (!instruction) return;
 
     setAgentStage('visualizing');
-    setMessages(prev => [...prev, { 
-      id: uuidv4(), 
-      role: 'system', 
-      content: `Editing visual for slide "${slide.title}"...`, 
-      timestamp: Date.now() 
+    setMessages(prev => [...prev, {
+      id: uuidv4(),
+      role: 'system',
+      content: `Editing visual for slide "${slide.title}"...`,
+      timestamp: Date.now()
     }]);
 
     try {
@@ -261,11 +243,11 @@ export default function App() {
         slides: deck.slides.map(s => s.id === slideId ? { ...s, visual: { ...s.visual!, url: newUrl } } : s)
       };
       updateDeckWithHistory(newDeck);
-      setMessages(prev => [...prev, { 
-        id: uuidv4(), 
-        role: 'system', 
-        content: `Visual updated successfully.`, 
-        timestamp: Date.now() 
+      setMessages(prev => [...prev, {
+        id: uuidv4(),
+        role: 'system',
+        content: `Visual updated successfully.`,
+        timestamp: Date.now()
       }]);
     } catch (error) {
       console.error(error);
@@ -293,11 +275,11 @@ export default function App() {
     if (!instruction) return;
 
     setAgentStage('visualizing');
-    setMessages(prev => [...prev, { 
-      id: uuidv4(), 
-      role: 'system', 
-      content: `Regenerating visual for slide "${slide.title}"...`, 
-      timestamp: Date.now() 
+    setMessages(prev => [...prev, {
+      id: uuidv4(),
+      role: 'system',
+      content: `Regenerating visual for slide "${slide.title}"...`,
+      timestamp: Date.now()
     }]);
 
     try {
@@ -307,11 +289,11 @@ export default function App() {
         slides: deck.slides.map(s => s.id === slideId ? { ...s, visual: { ...s.visual!, url: newUrl, videoUrl: undefined } } : s)
       };
       updateDeckWithHistory(newDeck);
-      setMessages(prev => [...prev, { 
-        id: uuidv4(), 
-        role: 'system', 
-        content: `Visual regenerated successfully.`, 
-        timestamp: Date.now() 
+      setMessages(prev => [...prev, {
+        id: uuidv4(),
+        role: 'system',
+        content: `Visual regenerated successfully.`,
+        timestamp: Date.now()
       }]);
     } catch (error) {
       console.error(error);
@@ -336,11 +318,11 @@ export default function App() {
     if (!slide || !slide.visual?.url) return;
 
     setAgentStage('visualizing');
-    setMessages(prev => [...prev, { 
-      id: uuidv4(), 
-      role: 'system', 
-      content: `Animating visual for slide "${slide.title}"...`, 
-      timestamp: Date.now() 
+    setMessages(prev => [...prev, {
+      id: uuidv4(),
+      role: 'system',
+      content: `Animating visual for slide "${slide.title}"...`,
+      timestamp: Date.now()
     }]);
 
     try {
@@ -350,11 +332,11 @@ export default function App() {
         slides: deck.slides.map(s => s.id === slideId ? { ...s, visual: { ...s.visual!, videoUrl } } : s)
       };
       updateDeckWithHistory(newDeck);
-      setMessages(prev => [...prev, { 
-        id: uuidv4(), 
-        role: 'system', 
-        content: `Visual animated successfully.`, 
-        timestamp: Date.now() 
+      setMessages(prev => [...prev, {
+        id: uuidv4(),
+        role: 'system',
+        content: `Visual animated successfully.`,
+        timestamp: Date.now()
       }]);
     } catch (error) {
       console.error(error);
@@ -365,10 +347,7 @@ export default function App() {
   };
 
   const handleNewPresentation = () => {
-    setDeck(null);
-    setHistory([]);
-    setHistoryIndex(-1);
-    historyIndexRef.current = -1;
+    resetHistory();
     localStorage.removeItem('autosave_deck');
     localStorage.removeItem('autosave_settings');
     setMessages([{
@@ -379,29 +358,63 @@ export default function App() {
     }]);
   };
 
+  const handleUpdateSlide = (slideId: string, updates: Partial<SlideData>) => {
+    if (!deck) return;
+    const newDeck: DeckData = {
+      ...deck,
+      slides: deck.slides.map(s => s.id === slideId ? { ...s, ...updates } : s)
+    };
+    updateDeckWithHistory(newDeck);
+  };
+
   return (
     <div className="flex h-screen w-full overflow-hidden font-sans text-zinc-900 bg-transparent">
       {/* Left Sidebar - Settings */}
-      <Sidebar 
-        settings={settings} 
-        onChange={setSettings} 
-        onNew={handleNewPresentation} 
+      <Sidebar
+        settings={settings}
+        onChange={setSettings}
+        onNew={handleNewPresentation}
         hasKey={hasKey}
         onSelectKey={handleSelectKey}
+        onLLMSettingsChange={(newSettings) => {
+          setLlmSettings(newSettings);
+          setHasKey(true);
+        }}
+        onLoadDeck={async (id) => {
+          try {
+            const loadedDeck = await fetchDeck(id);
+            resetHistory(loadedDeck);
+            if (loadedDeck.settings) {
+              setSettings(loadedDeck.settings);
+            }
+            setMessages([
+              {
+                id: uuidv4(),
+                role: 'system',
+                content: `Loaded presentation "${loadedDeck.title}"`,
+                timestamp: Date.now()
+              }
+            ]);
+          } catch (error) {
+            console.error("Failed to load deck:", error);
+            alert("Unable to load the presentation. Please try again.");
+          }
+        }}
       />
 
       {/* Center - Slide Preview */}
-      <SlidePreview 
-        deck={deck} 
-        onRefineSlide={handleRefineSlide} 
-        onSelectTemplate={handleSelectTemplate} 
+      <SlidePreview
+        deck={deck}
+        onRefineSlide={handleRefineSlide}
+        onSelectTemplate={handleSelectTemplate}
         onEditVisual={handleEditVisual}
         onRegenerateVisual={handleRegenerateVisual}
         onAnimateVisual={handleAnimateVisual}
+        onUpdateSlide={handleUpdateSlide}
         onUndo={handleUndo}
         onRedo={handleRedo}
-        canUndo={historyIndex > 0}
-        canRedo={historyIndex < history.length - 1}
+        canUndo={canUndo}
+        canRedo={canRedo}
         isSaving={isSaving}
         lastSaved={lastSaved}
       />

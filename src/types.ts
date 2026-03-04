@@ -42,18 +42,19 @@ export interface PresentationTemplate {
 
 export interface DeckData {
   id: string;
+  title: string;
   settings: DeckSettings;
   slides: SlideData[];
 }
 
-export type AgentStage = 
-  | 'idle' 
-  | 'clarifying' 
-  | 'researching' 
-  | 'outlining' 
-  | 'drafting' 
-  | 'visualizing' 
-  | 'reviewing' 
+export type AgentStage =
+  | 'idle'
+  | 'clarifying'
+  | 'researching'
+  | 'outlining'
+  | 'drafting'
+  | 'visualizing'
+  | 'reviewing'
   | 'formatting'
   | 'complete';
 
@@ -62,4 +63,31 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   timestamp: number;
+}
+
+// ── LLM Provider Types ──
+
+export type LLMProvider = 'gemini' | 'zai' | 'openrouter' | 'anthropic' | 'chatgpt' | 'ollama' | 'llmstudio';
+
+export interface LLMSettings {
+  id?: string;
+  provider: LLMProvider;
+  model_id: string;
+  api_key?: string;
+  base_url?: string;
+  updated_at?: string;
+}
+
+export interface LLMModel {
+  id: string;
+  name: string;
+  context?: string;
+}
+
+export interface LLMProviderInfo {
+  id: LLMProvider;
+  name: string;
+  models: LLMModel[];
+  requires_key: boolean;
+  default_base_url?: string;
 }

@@ -1,10 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { DeckData, SlideData, PresentationTemplate } from '../types';
 import { Slide } from './Slide';
 import { Download, FileText, LayoutGrid, Maximize2, Edit3, Lock, Unlock, Undo, Redo, Save, CheckCircle2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { exportToPPTX, exportToPDF } from '../services/exportService';
 import { TemplateSelector } from './TemplateSelector';
+import { useKeyboardNavigation, useScrollIntoView } from '../hooks';
+import { fadeIn, scaleIn } from '../animations';
 
 interface SlidePreviewProps {
   deck: DeckData | null;
@@ -13,6 +15,7 @@ interface SlidePreviewProps {
   onEditVisual?: (slideId: string) => void;
   onRegenerateVisual?: (slideId: string) => void;
   onAnimateVisual?: (slideId: string) => void;
+  onUpdateSlide?: (slideId: string, updates: Partial<SlideData>) => void;
   onUndo?: () => void;
   onRedo?: () => void;
   canUndo?: boolean;
@@ -21,15 +24,34 @@ interface SlidePreviewProps {
   lastSaved?: Date | null;
 }
 
-export const SlidePreview: React.FC<SlidePreviewProps> = ({ 
-  deck, onRefineSlide, onSelectTemplate, onEditVisual, onRegenerateVisual, onAnimateVisual,
+export const SlidePreview: React.FC<SlidePreviewProps> = ({
+  deck, onRefineSlide, onSelectTemplate, onEditVisual, onRegenerateVisual, onAnimateVisual, onUpdateSlide,
   onUndo, onRedo, canUndo, canRedo, isSaving, lastSaved
 }) => {
-  const [activeSlideId, setActiveSlideId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'focus'>('focus');
   const [refineInput, setRefineInput] = useState('');
   const [isExporting, setIsExporting] = useState(false);
   const filmstripRef = React.useRef<HTMLDivElement>(null);
+
+  // ── Composable keyboard navigation hook ──
+  const getSlideKey = useCallback((s: SlideData) => s.id, []);
+  const {
+    activeIndex: activeSlideIndex,
+    setActiveIndex: setActiveSlideIndex,
+    setActiveId: setActiveSlideId,
+    activeId: activeSlideId,
+  } = useKeyboardNavigation({
+    items: deck?.slides ?? [],
+    getKey: getSlideKey,
+    enabled: viewMode === 'focus' && !!deck,
+  });
+
+  // ── Composable scroll-into-view hook ──
+  useScrollIntoView({
+    containerRef: filmstripRef,
+    activeSelector: activeSlideId ? `[data-slide-id="${activeSlideId}"]` : '',
+    enabled: viewMode === 'focus' && !!activeSlideId,
+  });
 
   if (!deck) {
     return (
@@ -44,42 +66,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
     );
   }
 
-  const activeSlideIndex = deck.slides.findIndex(s => s.id === (activeSlideId || deck.slides[0].id));
   const activeSlide = deck.slides[activeSlideIndex] || deck.slides[0];
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (viewMode !== 'focus') return;
-      // Don't trigger if user is typing in an input
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') {
-        if (e.key === ' ') e.preventDefault(); // Prevent space from scrolling
-        const nextIndex = (activeSlideIndex + 1) % deck.slides.length;
-        setActiveSlideId(deck.slides[nextIndex].id);
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'PageUp') {
-        const prevIndex = (activeSlideIndex - 1 + deck.slides.length) % deck.slides.length;
-        setActiveSlideId(deck.slides[prevIndex].id);
-      } else if (e.key === 'Home') {
-        setActiveSlideId(deck.slides[0].id);
-      } else if (e.key === 'End') {
-        setActiveSlideId(deck.slides[deck.slides.length - 1].id);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeSlideIndex, deck.slides, viewMode]);
-
-  // Scroll active slide into view in filmstrip
-  useEffect(() => {
-    if (viewMode === 'focus' && filmstripRef.current) {
-      const activeElement = filmstripRef.current.querySelector(`[data-slide-id="${activeSlide.id}"]`);
-      if (activeElement) {
-        activeElement.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-      }
-    }
-  }, [activeSlide.id, viewMode]);
 
   const handleExportPPTX = async () => {
     setIsExporting(true);
@@ -125,7 +112,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
       <div className="h-14 glass-panel border-b border-white/50 flex items-center justify-between px-4 shrink-0 z-20">
         <div className="flex items-center gap-4">
           <h1 className="font-semibold text-zinc-900 truncate max-w-[300px]">{deck.settings.title || 'Untitled Presentation'}</h1>
-          
+
           {/* Save Status */}
           <div className="flex items-center gap-1.5 text-xs text-zinc-500 font-medium">
             {isSaving ? (
@@ -142,7 +129,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
           </div>
 
           <div className="flex items-center gap-1 bg-white/30 p-1 rounded-lg border border-white/40 ml-2">
-            <button 
+            <button
               onClick={onUndo}
               disabled={!canUndo}
               className="p-1.5 rounded-md transition-colors text-zinc-600 hover:text-zinc-900 disabled:opacity-30 disabled:hover:text-zinc-600"
@@ -150,7 +137,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
             >
               <Undo className="w-4 h-4" />
             </button>
-            <button 
+            <button
               onClick={onRedo}
               disabled={!canRedo}
               className="p-1.5 rounded-md transition-colors text-zinc-600 hover:text-zinc-900 disabled:opacity-30 disabled:hover:text-zinc-600"
@@ -161,14 +148,14 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
           </div>
 
           <div className="flex items-center gap-1 bg-white/30 p-1 rounded-lg border border-white/40">
-            <button 
+            <button
               onClick={() => setViewMode('focus')}
               className={`p-1.5 rounded-md transition-colors ${viewMode === 'focus' ? 'bg-white shadow-sm text-indigo-700' : 'text-zinc-600 hover:text-zinc-900'}`}
               title="Focus View"
             >
               <Maximize2 className="w-4 h-4" />
             </button>
-            <button 
+            <button
               onClick={() => setViewMode('grid')}
               className={`p-1.5 rounded-md transition-colors ${viewMode === 'grid' ? 'bg-white shadow-sm text-indigo-700' : 'text-zinc-600 hover:text-zinc-900'}`}
               title="Grid View"
@@ -177,9 +164,9 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
             </button>
           </div>
         </div>
-        
+
         <div className="flex items-center gap-2">
-          <button 
+          <button
             onClick={handleExportPPTX}
             disabled={isExporting}
             className="flex items-center gap-2 px-3 py-1.5 glass-button text-zinc-800 text-sm font-medium rounded-lg disabled:opacity-50"
@@ -187,7 +174,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
             <Download className="w-4 h-4" />
             PPTX
           </button>
-          <button 
+          <button
             onClick={handleExportPDF}
             disabled={isExporting}
             className="flex items-center gap-2 px-3 py-1.5 glass-button text-zinc-800 text-sm font-medium rounded-lg disabled:opacity-50"
@@ -207,16 +194,16 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
               <AnimatePresence>
                 <motion.div
                   key={activeSlide.id}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
+                  initial={fadeIn.initial}
+                  animate={fadeIn.animate}
+                  exit={fadeIn.exit}
                   transition={{ duration: 0.3, ease: "easeInOut" }}
                   className="absolute inset-0"
                 >
-                  <Slide 
-                    slide={activeSlide} 
-                    settings={deck.settings} 
-                    isActive={true} 
+                  <Slide
+                    slide={activeSlide}
+                    settings={deck.settings}
+                    isActive={true}
                     onEditVisual={onEditVisual}
                     onRegenerateVisual={onRegenerateVisual}
                     onAnimateVisual={onAnimateVisual}
@@ -225,7 +212,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
                   />
                 </motion.div>
               </AnimatePresence>
-              
+
               {/* Slide Controls Overlay */}
               <div className="absolute top-4 right-4 opacity-0 group-hover:opacity-100 transition-opacity flex gap-2 z-20">
                 <button className="p-2 bg-white/90 backdrop-blur shadow-sm rounded-lg text-zinc-600 hover:text-indigo-600 transition-colors">
@@ -247,7 +234,7 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
                   placeholder="Ask AI to refine this specific slide (e.g. 'Make it more concise', 'Add a diagram')..."
                   className="flex-1 glass-input rounded-lg px-4 py-2 text-sm text-zinc-900 placeholder:text-zinc-500"
                 />
-                <button 
+                <button
                   type="submit"
                   disabled={!refineInput.trim()}
                   className="px-4 py-2 glass-button-primary rounded-lg disabled:opacity-50"
@@ -272,34 +259,34 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
                   <span><kbd className="font-sans px-1 bg-white/60 rounded border border-zinc-300">Home</kbd> / <kbd className="font-sans px-1 bg-white/60 rounded border border-zinc-300">End</kbd></span>
                 </div>
               </div>
-              <div 
+              <div
                 ref={filmstripRef}
                 className="flex gap-4 overflow-x-auto pb-4 snap-x scrollbar-hide"
               >
                 {deck.slides.map((slide, idx) => {
-                  const isActive = activeSlideId === slide.id || (!activeSlideId && idx === 0);
+                  const isCurrentActive = activeSlideId === slide.id || (!activeSlideId && idx === 0);
                   return (
-                    <div 
-                      key={slide.id} 
+                    <div
+                      key={slide.id}
                       data-slide-id={slide.id}
-                      className={`w-64 shrink-0 snap-start cursor-pointer group relative transition-all duration-300 ${isActive ? 'scale-105 z-10' : 'opacity-70 hover:opacity-100'}`}
+                      className={`w-64 shrink-0 snap-start cursor-pointer group relative transition-all duration-300 ${isCurrentActive ? 'scale-105 z-10' : 'opacity-70 hover:opacity-100'}`}
                       onClick={() => setActiveSlideId(slide.id)}
                     >
-                      <div className={`absolute -left-3 top-2 text-xs font-mono font-medium drop-shadow-sm transition-colors ${isActive ? 'text-indigo-600 scale-125' : 'text-zinc-600'}`}>
+                      <div className={`absolute -left-3 top-2 text-xs font-mono font-medium drop-shadow-sm transition-colors ${isCurrentActive ? 'text-indigo-600 scale-125' : 'text-zinc-600'}`}>
                         {idx + 1}
                       </div>
-                      <div 
-                        className={`w-full aspect-video rounded-lg overflow-hidden border-2 transition-all shadow-md ${isActive ? 'border-indigo-600 ring-4 ring-indigo-500/20 shadow-indigo-200' : 'border-white/50'}`}
+                      <div
+                        className={`w-full aspect-video rounded-lg overflow-hidden border-2 transition-all shadow-md ${isCurrentActive ? 'border-indigo-600 ring-4 ring-indigo-500/20 shadow-indigo-200' : 'border-white/50'}`}
                       >
                         <div className="w-[400%] h-[400%] origin-top-left scale-25 pointer-events-none">
                           <Slide slide={slide} settings={deck.settings} index={idx} totalSlides={deck.slides.length} />
                         </div>
                       </div>
-                      <div className={`mt-2 text-xs font-semibold truncate transition-colors drop-shadow-sm ${isActive ? 'text-indigo-700' : 'text-zinc-700 group-hover:text-indigo-700'}`}>
+                      <div className={`mt-2 text-xs font-semibold truncate transition-colors drop-shadow-sm ${isCurrentActive ? 'text-indigo-700' : 'text-zinc-700 group-hover:text-indigo-700'}`}>
                         {slide.title}
                       </div>
-                      {isActive && (
-                        <motion.div 
+                      {isCurrentActive && (
+                        <motion.div
                           layoutId="active-indicator"
                           className="absolute -bottom-1 left-0 right-0 h-1 bg-indigo-600 rounded-full"
                         />
@@ -315,8 +302,8 @@ export const SlidePreview: React.FC<SlidePreviewProps> = ({
           <div className="w-full max-w-7xl">
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
               {deck.slides.map((slide, idx) => (
-                <div 
-                  key={slide.id} 
+                <div
+                  key={slide.id}
                   className="group cursor-pointer"
                   onClick={() => {
                     setActiveSlideId(slide.id);
